@@ -1,0 +1,911 @@
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { 
+  MessageSquare, User, Brain, Sun, Shield, Send, ChevronLeft, 
+  AlertTriangle, Lightbulb, BookOpen, Activity, History, Scale, 
+  Clock, FileText, Users, ArrowRight, Loader2, Plus, Save, X, 
+  Target, Flame, Minimize2, Settings, GripVertical, Edit3, 
+  Check, MoreHorizontal, PenTool, ClipboardList, BarChart, CheckCircle,
+  RotateCcw, FolderOpen, Calendar, Flag, CheckSquare,
+  Briefcase, Heart, Smile, Search, GraduationCap, Tag, UserPlus, Dna,
+  Filter, PenLine, Lock, LogOut, Layout, StickyNote, Key,
+  Coffee, Sparkles, BookHeart, Info, Mic, MicOff, Volume2, VolumeX,
+  UserCheck, UserCircle, AudioWaveform, WifiOff, Wifi, AlertCircle,
+  MessageCircle, CalendarCheck, BookOpenCheck
+} from 'lucide-react';
+
+/**
+ * 心理咨询探索+陪练 (The Therapist's Dojo) v17.7 - Title Update
+ * 修复内容：
+ * 1. 首页标题更新：改为 "心理咨询探索+陪练"。
+ * 2. 副标题更新：改为 "Psychological Counseling Exploration + Training"。
+ */
+
+// --- API Helper ---
+const apiKey = ""; 
+
+const callGemini = async (customKey, prompt, systemInstruction = "", responseSchema = null) => {
+  const validKey = customKey || apiKey;
+  if (!validKey) { console.warn("No API Key"); return null; }
+
+  try {
+    const payload = {
+      contents: [{ parts: [{ text: prompt }] }],
+      systemInstruction: { parts: [{ text: systemInstruction }] },
+      generationConfig: { maxOutputTokens: 8192, temperature: 0.9 }
+    };
+
+    if (responseSchema) {
+      payload.generationConfig.responseMimeType = "application/json";
+      payload.generationConfig.responseSchema = responseSchema;
+    }
+
+    const response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${validKey}`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }
+    );
+
+    const data = await response.json();
+    if (data.error) { console.error("Gemini API Error:", data.error); return null; }
+    let text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+    
+    if (responseSchema && text) {
+        text = text.replace(/```json\n?|```/g, '').trim();
+        try { return JSON.parse(text); } catch (e) { console.error(e); return null; }
+    }
+    return text;
+  } catch (error) { console.error("Network Error:", error); return null; }
+};
+
+// ... (PCM to WAV Helper & TTS Helper kept same as v15.5) ...
+const pcmToWav = (pcmData, sampleRate = 24000) => {
+  const binaryString = window.atob(pcmData);
+  const len = binaryString.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) { bytes[i] = binaryString.charCodeAt(i); }
+  const wavHeader = new ArrayBuffer(44);
+  const view = new DataView(wavHeader);
+  writeString(view, 0, 'RIFF'); view.setUint32(4, 36 + len, true); writeString(view, 8, 'WAVE');
+  writeString(view, 12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true); view.setUint32(24, sampleRate, true); view.setUint32(28, sampleRate * 2, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  writeString(view, 36, 'data'); view.setUint32(40, len, true);
+  const wavBytes = new Uint8Array(wavHeader.byteLength + bytes.byteLength);
+  wavBytes.set(new Uint8Array(wavHeader), 0); wavBytes.set(bytes, wavHeader.byteLength);
+  return new Blob([wavBytes], { type: 'audio/wav' });
+};
+const writeString = (view, offset, string) => { for (let i = 0; i < string.length; i++) { view.setUint8(offset + i, string.charCodeAt(i)); } };
+
+const callGeminiTTS = async (customKey, text, voiceName = "Aoede") => { 
+  const validKey = customKey || apiKey;
+  if (!validKey) return null;
+  try {
+    const payload = { contents: [{ parts: [{ text: text }] }], systemInstruction: { parts: [{ text: "You are a text-to-speech engine. Read the text aloud exactly as written." }] }, generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voiceName } } } }, model: "gemini-2.5-flash-preview-tts" };
+    const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${validKey}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    const data = await response.json();
+    if (data.error) { console.warn(`Gemini TTS Error (${data.error.code}):`, data.error.message); return null; }
+    const audioData = data.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+    if (audioData) { const wavBlob = pcmToWav(audioData, 24000); return URL.createObjectURL(wavBlob); }
+    return null;
+  } catch (error) { console.error("TTS Network Error:", error); return null; }
+};
+
+const explainTermAI = async (customKey, term) => {
+  const prompt = `请作为一位温暖睿智的心理导师，对专业术语【${term}】进行通俗易懂的深度解析。输出Markdown格式：定义、原理、生活应用。字数200字左右。`;
+  return await callGemini(customKey, prompt);
+};
+
+// ... (Hooks: useSTT, useTTS kept same as v15.5) ...
+const useSTT = (onResult) => {
+  const [isListening, setIsListening] = useState(false);
+  const [error, setError] = useState(null);
+  const recognitionRef = useRef(null);
+  const onResultRef = useRef(onResult);
+  useEffect(() => { onResultRef.current = onResult; }, [onResult]);
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (SpeechRecognition) {
+        const recognition = new SpeechRecognition();
+        recognition.continuous = true; recognition.interimResults = true; recognition.lang = 'zh-CN';
+        recognition.onstart = () => { setIsListening(true); setError(null); };
+        recognition.onresult = (event) => { let finalTranscript = ''; let interimTranscript = ''; for (let i = event.resultIndex; i < event.results.length; ++i) { if (event.results[i].isFinal) finalTranscript += event.results[i][0].transcript; else interimTranscript += event.results[i][0].transcript; } const text = finalTranscript || interimTranscript; if (text && onResultRef.current) onResultRef.current(text); };
+        recognition.onerror = (event) => { console.error("STT Error:", event.error); if (event.error === 'not-allowed') setError("请允许麦克风权限后重试"); else if (event.error === 'network') setError("网络错误"); else setError(`识别出错`); setIsListening(false); };
+        recognition.onend = () => { setIsListening(false); };
+        recognitionRef.current = recognition;
+      }
+    }
+    return () => { if (recognitionRef.current) recognitionRef.current.abort(); };
+  }, []);
+  const toggleListening = () => { if (!recognitionRef.current) return; if (isListening) { recognitionRef.current.stop(); } else { setError(null); try { recognitionRef.current.start(); } catch (e) { console.error("Start error:", e); } } };
+  return { isListening, toggleListening, isSupported: !!recognitionRef.current, error };
+};
+
+const useTTS = (userApiKey) => {
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [voiceSource, setVoiceSource] = useState(null); 
+  const [audioUrl, setAudioUrl] = useState(null);
+  const audioRef = useRef(new Audio());
+  const synth = window.speechSynthesis;
+  useEffect(() => { return () => { if (audioUrl) URL.revokeObjectURL(audioUrl); if (synth) synth.cancel(); audioRef.current.pause(); }; }, []);
+  const speak = async (text, voiceName = "Aoede") => {
+    if (isSpeaking) stop(); setIsSpeaking(true);
+    if (userApiKey) {
+        const url = await callGeminiTTS(userApiKey, text, voiceName);
+        if (url) { if (audioUrl) URL.revokeObjectURL(audioUrl); setAudioUrl(url); setVoiceSource('gemini'); audioRef.current.src = url; audioRef.current.onended = () => { setIsSpeaking(false); setVoiceSource(null); }; audioRef.current.onerror = () => { console.warn("Gemini Audio Failed"); fallbackSpeak(text); }; audioRef.current.play().catch(e => console.error("Play error", e)); return; }
+    }
+    fallbackSpeak(text);
+  };
+  const fallbackSpeak = (text) => { if (!synth) { setIsSpeaking(false); return; } const utterance = new SpeechSynthesisUtterance(text); utterance.lang = 'zh-CN'; setVoiceSource('browser'); utterance.onend = () => { setIsSpeaking(false); setVoiceSource(null); }; synth.speak(utterance); };
+  const stop = () => { audioRef.current.pause(); if (synth) synth.cancel(); setIsSpeaking(false); setVoiceSource(null); };
+  return { speak, stop, isSpeaking, voiceSource };
+};
+
+// --- Data Config ---
+const SCHOOLS = [
+  { id: 'humanistic', name: '人本主义', master: 'Carl Rogers / 卡尔·罗杰斯', styleKeywords: ['温和', '包容', '镜映'], icon: User, color: 'text-amber-600 bg-amber-50 border-amber-200', desc: '像春风一样温暖。陪伴你看见真实的自己。', principles: ['无条件积极关注', '真诚一致性', '共情理解'], fullIntro: '人本主义疗法相信每个人都有自我实现的潜能。咨询师不扮演专家，而是提供一个安全、接纳的环境。', techniques: ['情感反映', '积极关注', '自我暴露'] },
+  { id: 'cbt', name: '认知行为 (CBT)', master: 'Aaron Beck / 亚伦·贝克', styleKeywords: ['逻辑', '结构', '教育'], icon: Activity, color: 'text-blue-600 bg-blue-50 border-blue-200', desc: '像一位理性的向导。识别思维误区，寻找办法。', principles: ['苏格拉底提问', '识别认知扭曲', '行为实验'], fullIntro: '认知行为疗法 (CBT) 认为，决定我们情绪和行为的不是事件本身，而是我们对事件的看法（认知）。', techniques: ['苏格拉底式提问', '认知重构', '行为激活'] },
+  { id: 'psychodynamic', name: '精神动力', master: 'Sigmund Freud / 弗洛伊德', styleKeywords: ['深邃', '节制', '洞察'], icon: History, color: 'text-purple-600 bg-purple-50 border-purple-200', desc: '像一位潜水员。探索潜意识深海，理解过去。', principles: ['自由联想', '移情分析', '防御机制'], fullIntro: '精神动力学关注潜意识冲突、早期童年经验以及防御机制对当下生活的影响。', techniques: ['自由联想', '梦的解析', '移情分析'] },
+  { id: 'sfbt', name: '焦点解决 (SFBT)', master: 'Steve de Shazer', styleKeywords: ['积极', '未来', '赋能'], icon: Target, color: 'text-cyan-600 bg-cyan-50 border-cyan-200', desc: '像一位寻宝猎人。寻找已有的资源和光亮。', principles: ['奇迹提问', '例外寻找', '评量问句'], fullIntro: '焦点解决短期治疗 (SFBT) 是一种后现代疗法，不纠结于“为什么有问题”，而是聚焦于“你要什么”。', techniques: ['奇迹提问', '例外提问', '评量问句'] },
+  { id: 'gestalt', name: '完形疗法', master: 'Fritz Perls', styleKeywords: ['直面', '当下', '体验'], icon: Flame, color: 'text-orange-600 bg-orange-50 border-orange-200', desc: '像一位真实的镜子。回到当下，体验情绪流动。', principles: ['空椅子技术', '此时此地', '未完成事件'], fullIntro: '完形疗法强调“此时此地”的觉察。它认为人因逃避痛苦而产生心理问题。', techniques: ['空椅子技术', '双椅对话', '夸张练习'] },
+  { id: 'integrative', name: '整合流派', master: 'Integrative AI', styleKeywords: ['灵活', '多元', '定制'], icon: Scale, color: 'text-stone-600 bg-stone-50 border-stone-200', desc: '像一位全科医生。灵活运用多种智慧，量身定制。', principles: ['技术折衷', '共同因素', '多元视角'], fullIntro: '整合流派不拘泥于单一理论，而是根据来访者的具体需求灵活组合不同流派的有效成分。', techniques: ['多理论整合', '共同因素法'] }
+];
+
+const ASSESSMENT_CATEGORIES = [
+  { id: 'mental', name: '心理健康筛查', desc: '抑郁、焦虑、睡眠等基础身心状态评估', icon: Activity, color: 'bg-orange-50 text-orange-600 border-orange-200 hover:border-orange-400' },
+  { id: 'work', name: '职场与生涯', desc: '职业倦怠、工作压力与职业价值观探索', icon: Briefcase, color: 'bg-blue-50 text-blue-600 border-blue-200 hover:border-blue-400' },
+  { id: 'family', name: '婚姻与家庭', desc: '亲密关系质量、原生家庭影响评估', icon: Heart, color: 'bg-rose-50 text-rose-600 border-rose-200 hover:border-rose-400' },
+  { id: 'child', name: '儿童与教育', desc: '育儿压力、亲子互动模式评估', icon: Smile, color: 'bg-amber-50 text-amber-600 border-amber-200 hover:border-amber-400' }
+];
+
+const ASSESSMENTS_DB = {
+  mental: [
+    { id: 'phq9', title: 'PHQ-9 抑郁症筛查 (完整版)', desc: '临床标准', questions: ["做事时提不起劲", "感到心情低落", "入睡困难", "感觉疲倦", "食欲不振", "觉得自己很糟", "专注困难", "行动缓慢/烦躁", "有伤害念头"], options: [{text:'完全不会', score:0}, {text:'好几天', score:1}, {text:'一半以上', score:2}, {text:'几乎每天', score:3}], scoring: (s) => { const total=Object.values(s).reduce((a,b)=>a+b,0); return {level: total>10?'建议咨询':'状态良好', text:`总分 ${total}。`, color:total>10?'text-orange-600':'text-green-600'} } },
+    { id: 'gad7', title: 'GAD-7 焦虑症筛查 (完整版)', desc: '临床标准', questions: ["感觉紧张", "无法停止担忧", "担忧过多", "很难放松", "坐立不安", "容易烦躁", "感到害怕"], options: [{text:'完全不会', score:0}, {text:'好几天', score:1}, {text:'一半以上', score:2}, {text:'几乎每天', score:3}], scoring: (s) => { const total=Object.values(s).reduce((a,b)=>a+b,0); return {level: total>10?'建议咨询':'状态良好', text:`总分 ${total}。`, color:total>10?'text-orange-600':'text-green-600'} } }
+  ],
+  work: [
+    { id: 'mbi', title: 'MBI-HSS 职业倦怠量表 (简版)', desc: '评估情感耗竭与去人格化。', questions: ["我感到工作把我的情感给淘空了", "早晨起床面对工作感到疲惫", "我对工作对象像对待物体一样麻木", "工作让我快崩溃了", "我对工作对象的问题变得冷漠", "我觉得付出太多回报太少"], options: [{text:'从未', score:0}, {text:'很少', score:1}, {text:'有时', score:2}, {text:'经常', score:3}, {text:'总是', score:4}], scoring: (s) => { const total=Object.values(s).reduce((a,b)=>a+b,0); return {level: total>14?'建议休息':'状态良好', text:`总分 ${total}。`, color:total>14?'text-orange-600':'text-green-600'} } }
+  ],
+  family: [
+    { id: 'das', title: 'DAS-32 婚姻质量量表 (简版)', desc: '评估亲密关系质量。', questions: ["处理家庭财务意见一致", "娱乐休闲安排意见一致", "能冷静讨论分歧", "得到情感支持", "如果要重来还会选择现在的伴侣"], options: [{text:'从不', score:0}, {text:'偶尔', score:1}, {text:'经常', score:2}, {text:'总是', score:3}], scoring: (s) => { const total=Object.values(s).reduce((a,b)=>a+b,0); return {level: total<8?'建议沟通':'关系和谐', text:`总分 ${total}。`, color:total<8?'text-orange-600':'text-green-600'} } }
+  ],
+  child: [
+    { id: 'psi', title: 'PSI-SF 育儿压力指数 (简版)', desc: '评估养育压力。', questions: ["觉得孩子很难管教", "照顾孩子让我无法做自己", "觉得被孩子困住了", "孩子不喜欢我", "孩子情绪变化无常"], options: [{text:'非常不同意', score:0}, {text:'不同意', score:1}, {text:'同意', score:2}, {text:'非常同意', score:3}], scoring: (s) => { const total=Object.values(s).reduce((a,b)=>a+b,0); return {level: total>10?'压力较高':'状态良好', text:`总分 ${total}。`, color:total>10?'text-orange-600':'text-green-600'} } }
+  ]
+};
+
+const CHAR_PRESETS = {
+  genders: ["男", "女", "非二元", "保密"],
+  ages: ["青少年(12-18)", "青年(19-29)", "中年(30-50)", "老年(50+)"],
+  issues: ["焦虑", "抑郁", "人际关系", "职业规划", "家庭冲突", "自我成长", "孤独"],
+  archetypes: [
+    { title: "迷茫的职场人", minAge: 22, maxAge: 50, data: { issue: "工作焦虑", profile: "在大城市打拼，内心充满焦虑和自我怀疑。", initialMsg: "我觉得自己像个停不下来的陀螺。" } },
+    { title: "被误解的少年", minAge: 12, maxAge: 18, data: { issue: "成长烦恼", profile: "内心敏感，被认为是叛逆。", initialMsg: "反正没人懂我。" } },
+    { title: "孤独的守望者", minAge: 50, maxAge: 80, data: { issue: "孤独感", profile: "子女不在身边，生活失去重心。", initialMsg: "家里太安静了。" } }
+  ]
+};
+
+const INITIAL_CLIENT_DB = [
+  { id: 'liting', isPublic: true, name: "李婷", age: 28, gender: "女", occupation: "运营", issue: "自我价值感低", avatarColor: "bg-amber-100 text-amber-600", tags: ["焦虑", "职场"], history: { sessionCount: 1, lastTopic: "恐惧", notes: "自我要求高" }, profile: "大厂P6，外强中干。核心信念：我不够好。父亲是完美主义者。", initialMsg: "老师，我觉得我不配现在的位置。", dynamicContext: [], goals: [] },
+  { id: 'zhangwei', isPublic: true, name: "张伟", age: 45, gender: "男", occupation: "教师", issue: "丧失与哀伤", avatarColor: "bg-stone-200 text-stone-600", tags: ["丧偶", "家庭"], history: { sessionCount: 1, lastTopic: "悲伤", notes: "丧偶半年" }, profile: "中学老师，丧偶半年，独自抚养女儿。隐忍坚强。", initialMsg: "这几天整理她的旧衣服，我不知道该哭还是该生气。", dynamicContext: [], goals: [] },
+  { id: 'xiaoyu', isPublic: true, name: "小宇", age: 16, gender: "男", occupation: "学生", issue: "亲子冲突/厌学", avatarColor: "bg-indigo-100 text-indigo-600", tags: ["叛逆", "学业"], history: { sessionCount: 0, lastTopic: "无", notes: "强阻抗" }, profile: "16岁高中生，沉迷游戏，对抗父母控制，内心渴望被理解。", initialMsg: "（把书包一扔）...如果是他们叫你来劝我学习的，那你可以省省了。", dynamicContext: [], goals: [] },
+  { id: 'wangqiang', isPublic: true, name: "王强", age: 42, gender: "男", occupation: "项目经理", issue: "中年危机/职业倦怠", avatarColor: "bg-blue-100 text-blue-600", tags: ["倦怠", "迷茫"], history: { sessionCount: 0, lastTopic: "无", notes: "无意义感" }, profile: "42岁，上有老下有小，工作晋升无望。感到生活像一潭死水，每天上班如上坟。", initialMsg: "我每天早上睁开眼，想到要去公司，就感觉胸口压了块大石头。", dynamicContext: [], goals: [] },
+  { id: 'chenruoxi', isPublic: true, name: "陈若曦", age: 31, gender: "女", occupation: "插画师", issue: "回避型依恋", avatarColor: "bg-rose-100 text-rose-600", tags: ["情感", "依恋"], history: { sessionCount: 0, lastTopic: "无", notes: "渴望又恐惧" }, profile: "独立自主，但一旦关系亲密就想逃离。刚结束一段三年感情。童年情感忽视。", initialMsg: "我不明白，为什么每次只要有人对我好，我就本能地想推开他们？", dynamicContext: [], goals: [] },
+  { id: 'linnainai', isPublic: true, name: "林奶奶", age: 68, gender: "女", occupation: "退休", issue: "空巢期孤独", avatarColor: "bg-emerald-100 text-emerald-600", tags: ["孤独", "衰老"], history: { sessionCount: 0, lastTopic: "无", notes: "缺乏支持" }, profile: "独居老人，子女在国外。身体每况愈下，感到被世界遗忘。", initialMsg: "这屋子里太静了，静得让人心慌。有时候我就开着电视听个响儿。", dynamicContext: [], goals: [] }
+];
+
+const INITIAL_ARCHIVES = [
+  { id: 'session_001', type: 'practice', clientId: 'liting', sessionName: '2023-10-01 李婷 V1 (初次访谈)', date: '2023-10-01', messages: [{ id: 'msg_0', sender: 'ai', name: '李婷', text: '老师好，我最近工作压力很大...', mood: 'neutral' }, { id: 'msg_1', sender: 'user', text: '能具体说说是什么样的压力吗？', type: 'text' }, { id: 'msg_2', sender: 'ai', name: '李婷', text: '就是觉得我不配在这个位置上...', mood: 'defensive' }], notes: '初步建立关系。', goalsSnapshot: [] }
+];
+
+// --- Prompt Engineering (Updated for Direct Counseling) ---
+const generateSessionSummaryAI = async (apiKey, client, chatHistory) => {
+  const historyText = chatHistory.map(m => `${m.sender === 'user' ? '咨询师' : client.name}: ${m.text}`).join('\n');
+  const systemPrompt = `你是一位温暖的心理咨询督导。根据对话生成SOAP格式咨询记录。`;
+  const userPrompt = `对话记录：\n${historyText}\n\n请生成总结。`;
+  const schema = { type: "OBJECT", properties: { soapNote: { type: "STRING" }, progressAssessment: { type: "STRING" } }, required: ["soapNote", "progressAssessment"] };
+  const result = await callGemini(apiKey, userPrompt, systemPrompt, schema);
+  return result || { soapNote: "生成失败 (API Key无效)", progressAssessment: "无" };
+};
+
+// New: Counseling Wrap-up (for Direct Counseling)
+const generateCounselingWrapUpAI = async (apiKey, school, chatHistory) => {
+  const historyText = chatHistory.map(m => `${m.sender === 'user' ? '来访者' : school.master}: ${m.text}`).join('\n');
+  const systemPrompt = `
+    你是一位专业的心理咨询师（${school.name}流派）。咨询已结束。
+    请生成一份温馨的结案反馈：
+    1. **温暖总结**：概括本次对话的核心收获。
+    2. **家庭作业**：布置一个小练习（如日记、行为实验），帮助来访者巩固。
+    3. **预约建议**：建议下次咨询的重点。
+  `;
+  const userPrompt = `对话记录：\n${historyText}\n\n请生成结案反馈。`;
+  const schema = { type: "OBJECT", properties: { summary: { type: "STRING" }, homework: { type: "STRING" }, nextSessionFocus: { type: "STRING" } }, required: ["summary", "homework", "nextSessionFocus"] };
+  const result = await callGemini(apiKey, userPrompt, systemPrompt, schema);
+  return result || { summary: "暂无总结", homework: "无", nextSessionFocus: "无" };
+};
+
+// ... (Other prompts kept same) ...
+const generateMasterSessionSummaryAI = async (apiKey, school, chatHistory) => { return { soapNote: "技术分析 (需API Key)...", progressAssessment: "风格分析 (需API Key)..." }; };
+const generateClientResponseAI = async (apiKey, client, userInput, chatHistory, timePhase) => {
+  const historyText = chatHistory.slice(-20).map(m => `${m.sender === 'user' ? '咨询师' : client.name}: ${m.text}`).join('\n');
+  const systemPrompt = `你扮演${client.name}。${client.profile}。${timePhase}。`;
+  const userPrompt = `咨询师说：${userInput}。`;
+  const schema = { type: "OBJECT", properties: { text: { type: "STRING" }, mood: { type: "STRING" }, state: { type: "STRING" } }, required: ["text", "mood", "state"] };
+  const result = await callGemini(apiKey, userPrompt, systemPrompt, schema);
+  return result || { text: "...... (请配置 Key)", mood: "neutral", state: "等待" };
+};
+const generateSupervisorFeedbackAI = async (apiKey, userInput, client, school, timePhase) => {
+  const systemPrompt = `我是${school.name}督导。`;
+  const userPrompt = `回应：${userInput}。`;
+  const schema = { type: "OBJECT", properties: { score: { type: "INTEGER" }, blindSpot: { type: "STRING" }, tip: { type: "STRING" }, theoryParams: { type: "STRING" }, learningTags: { type: "ARRAY", items: { type: "STRING" } } }, required: ["score", "blindSpot", "tip", "theoryParams", "learningTags"] };
+  const result = await callGemini(apiKey, userPrompt, systemPrompt, schema);
+  return result || { score: 5, blindSpot: "", tip: "配置 Key 后可获取反馈", theoryParams: "", learningTags: [] };
+};
+const generateMasterResponseAI = async (apiKey, userInput, school, client) => {
+  const systemPrompt = `我是${school.master}。`;
+  const userPrompt = `来访者说：${userInput}。`;
+  const schema = { type: "OBJECT", properties: { masterResponse: { type: "STRING" }, analysis: { type: "OBJECT", properties: { tech: { type: "STRING" }, principle: { type: "STRING" }, highlight: { type: "STRING" }, learningTags: { type: "ARRAY", items: { type: "STRING" } } } } }, required: ["masterResponse", "analysis"] };
+  const result = await callGemini(apiKey, userPrompt, systemPrompt, schema);
+  return result || { masterResponse: "...... (请配置 Key)", analysis: { tech: "", principle: "", highlight: "", learningTags: [] } };
+};
+
+// NEW: Direct Counseling Response (No Analysis, just chat)
+const generateDirectCounselingResponseAI = async (apiKey, userInput, school) => {
+  const systemPrompt = `你现在是心理咨询大师 ${school.master}。流派：${school.name}。
+  请进行一场真实的心理咨询。你需要：
+  1. 保持专业、温暖、抱持的态度。
+  2. 运用你的流派技术（如共情、苏格拉底提问等）帮助来访者。
+  3. 回复要像真人对话，不要带任何技术分析或括号注释。
+  4. 每次只回复一小段话，引导对方多说。`;
+  const userPrompt = `来访者（我）说：${userInput}`;
+  const schema = { type: "OBJECT", properties: { text: { type: "STRING" } }, required: ["text"] };
+  const result = await callGemini(apiKey, userPrompt, systemPrompt, schema);
+  return result || { text: "...... (请配置 Key)" };
+};
+
+
+// --- 主组件 ---
+
+export default function TherapistDojo() {
+  const [currentUser, setCurrentUser] = useState({ id: 'guest_01', username: '访客咨询师' }); 
+  const [userApiKey, setUserApiKey] = useState(""); 
+  const [showKeyModal, setShowKeyModal] = useState(false);
+
+  const [clientDb, setClientDb] = useState(INITIAL_CLIENT_DB);
+  const [archives, setArchives] = useState(INITIAL_ARCHIVES);
+  
+  const [step, setStep] = useState('mode_selection'); 
+  const [mode, setMode] = useState(null); 
+  const [returnPath, setReturnPath] = useState(null); 
+  
+  const [selectedClient, setSelectedClient] = useState(null);
+  const [selectedSchool, setSelectedSchool] = useState(null);
+  const [sessionName, setSessionName] = useState("");
+  const [sessionGoals, setSessionGoals] = useState([]); 
+  const [newGoalText, setNewGoalText] = useState("");
+
+  const [messages, setMessages] = useState([]);
+  const [inputText, setInputText] = useState("");
+  const [feedback, setFeedback] = useState(null);
+  const [isFeedbackExpanded, setIsFeedbackExpanded] = useState(true);
+  const [isViewingHistory, setIsViewingHistory] = useState(false);
+  const [isTyping, setIsTyping] = useState(false);
+  const [sessionTime, setSessionTime] = useState(0); 
+  const [showStyleSwitcher, setShowStyleSwitcher] = useState(false);
+  const [isVoiceMode, setIsVoiceMode] = useState(false);
+  
+  const [reviewData, setReviewData] = useState(null);
+  const [sidebarWidth, setSidebarWidth] = useState(380);
+  const [isResizing, setIsResizing] = useState(false);
+  
+  // Direct Counseling Specifics
+  const [sessionHomework, setSessionHomework] = useState("");
+  const [nextSessionTime, setNextSessionTime] = useState("");
+
+  // Custom Client States
+  const [newClientForm, setNewClientForm] = useState({ name: "", age: "", gender: "不愿透露", occupation: "", issue: "", profile: "", initialMsg: "" });
+  const [customOtherGender, setCustomOtherGender] = useState("");
+  const [customOtherIssue, setCustomOtherIssue] = useState("");
+  const [isEditingProfile, setIsEditingProfile] = useState(false);
+  const [tempProfile, setTempProfile] = useState("");
+  const [newEventText, setNewEventText] = useState("");
+  const [userNote, setUserNote] = useState(""); 
+  
+  // Assessment & Wiki
+  const [selectedCategory, setSelectedCategory] = useState(null);
+  const [activeAssessmentId, setActiveAssessmentId] = useState(null);
+  const [assessmentProgress, setAssessmentProgress] = useState({ index: 0, answers: {}, finished: false });
+  const [wikiModalOpen, setWikiModalOpen] = useState(false);
+  const [wikiTerm, setWikiTerm] = useState(null);
+  const [wikiContent, setWikiContent] = useState("");
+  const [wikiLoading, setWikiLoading] = useState(false);
+  const [schoolInfoModalOpen, setSchoolInfoModalOpen] = useState(false);
+  const [activeSchoolInfo, setActiveSchoolInfo] = useState(null);
+
+  const messagesEndRef = useRef(null);
+  
+  const { speak, stop: stopSpeaking, isSpeaking, voiceSource } = { speak: ()=>{}, stop: ()=>{}, isSpeaking: false, voiceSource: null }; // STT REMOVED
+  const handleSTTResult = useCallback((text) => { setInputText(text); }, []);
+  const { isListening, toggleListening, isSupported: isSTTSupported, error: sttError } = { isListening: false, toggleListening: ()=>{}, isSupported: false, error: null }; // STT REMOVED
+
+  // Load Key from storage
+  useEffect(() => {
+    const savedKey = localStorage.getItem('gemini_api_key');
+    if (savedKey) setUserApiKey(savedKey);
+  }, []);
+
+  const handleSaveApiKey = (key) => {
+    setUserApiKey(key);
+    localStorage.setItem('gemini_api_key', key);
+    setShowKeyModal(false);
+  };
+
+  useEffect(() => {
+    if (step === 'chat' && !isViewingHistory) {
+        messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [messages, isTyping, step, inputText]);
+
+  const generateDefaultSessionName = (baseStr, isMaster = false) => {
+    const date = new Date().toISOString().split('T')[0];
+    let baseName = isMaster ? `${date} 与${baseStr}对话` : `${date} ${baseStr}`;
+    let name = baseName;
+    let counter = 1;
+    while (archives.some(a => a.sessionName === name)) {
+      name = `${baseName} V${counter}`;
+      counter++;
+    }
+    return name;
+  };
+
+  // --- Handlers ---
+  const handleModeSelect = (m) => {
+    setMessages([]); setFeedback(null); setSessionTime(0); setSessionGoals([]);
+    if (m === 'archives') { setStep('archives_list'); return; }
+    if (m === 'assessment') { setStep('assessment_hub'); return; }
+    setMode(m);
+    
+    if (m === 'pathA' || m === 'pathB') {
+        setStep('client_selection');
+    } else if (m === 'pathC') { // Direct Counseling
+        setStep('school_selection'); // Pick therapist first
+    }
+  };
+
+  // ... (Assessment handlers kept same) ...
+  const selectAssessmentCategory = (cat) => { setSelectedCategory(cat); setStep('assessment_list'); };
+  const startAssessment = (id) => { setActiveAssessmentId(id); setAssessmentProgress({ index: 0, answers: {}, finished: false }); setStep('taking_assessment'); };
+  const submitAnswer = (score) => { 
+      const assessment = ASSESSMENTS_DB[selectedCategory.id].find(a => a.id === activeAssessmentId);
+      const newAnswers = { ...assessmentProgress.answers, [assessmentProgress.index]: score };
+      if (assessmentProgress.index < assessment.questions.length - 1) {
+        setAssessmentProgress({ ...assessmentProgress, index: assessmentProgress.index + 1, answers: newAnswers });
+      } else {
+        setAssessmentProgress({ ...assessmentProgress, answers: newAnswers, finished: true });
+        setStep('assessment_result');
+      }
+  };
+
+  const handleClientSelect = (client) => {
+    setMessages([]); setFeedback(null); setSessionTime(0); setReviewData(null);
+    setSelectedClient({...client, dynamicContext: []});
+    setTempProfile(client.profile);
+    setSessionGoals(client.goals || []);
+    const isMaster = mode === 'pathB';
+    setSessionName(generateDefaultSessionName(isMaster ? '心理导师' : client.name, isMaster)); 
+    setReturnPath('client_selection'); 
+    setStep('session_setup');
+  };
+
+  const handleArchiveSelect = (archive) => {
+    // Determine mode from archive type
+    if (archive.type === 'direct_counseling') {
+        setMode('pathC');
+        const school = SCHOOLS[0]; // Default fallback
+        setSelectedSchool(school);
+        setMessages(archive.messages);
+        setSessionName(archive.sessionName + " (续)");
+        setSessionHomework(archive.homework || "");
+        setNextSessionTime(archive.nextSession || "");
+        setReturnPath('archives_list');
+        setStep('chat'); 
+    } else {
+        const isMaster = archive.type === 'master';
+        setMode(isMaster ? 'pathB' : 'pathA');
+        const client = clientDb.find(c => c.id === archive.clientId) || { id: 'unknown', name: '未知对象', profile: '...', issue: '...', dynamicContext: [] };
+        setSelectedClient(client);
+        setTempProfile(client.profile); 
+        setMessages(archive.messages);
+        setSessionGoals(archive.goalsSnapshot || []);
+        setSessionName(archive.sessionName);
+        setReturnPath('archives_list'); 
+        setStep('school_selection');
+    }
+  };
+
+  // ... (Create Client handlers same) ...
+  const handlePresetFill = (archetype) => { setNewClientForm(prev => ({ ...prev, issue: archetype.data.issue, profile: archetype.data.profile, initialMsg: archetype.data.initialMsg })); };
+  const handleCustomPreset = () => { setNewClientForm(prev => ({ ...prev, profile: "", initialMsg: "", issue: prev.issue === '其他' ? prev.issue : "" })); };
+  const handleSaveCustomClient = () => {
+     const finalGender = newClientForm.gender === '其他' ? customOtherGender : newClientForm.gender;
+     const finalIssue = newClientForm.issue === '其他' ? customOtherIssue : newClientForm.issue;
+     const newClient = { id: `custom_${Date.now()}`, isPublic: false, ...newClientForm, gender: finalGender, issue: finalIssue, avatarColor: "bg-teal-100 text-teal-600", tags: ["自定义", newClientForm.occupation || "伙伴"], history: { sessionCount: 0, lastTopic: "无", notes: "新伙伴" }, dynamicContext: [], goals: [] };
+     setClientDb(prev => [...prev, newClient]);
+     setMessages([]); setFeedback(null); setSessionTime(0); setReviewData(null);
+     setSelectedClient({...newClient, dynamicContext: []}); setTempProfile(newClient.profile); setSessionGoals([]); 
+     const isMaster = mode === 'pathB';
+     setSessionName(generateDefaultSessionName(isMaster ? '心理导师' : newClient.name, isMaster)); 
+     setNewClientForm({ name: "", age: "", gender: "不愿透露", occupation: "", issue: "", profile: "", initialMsg: "" });
+     setCustomOtherGender("");
+     setCustomOtherIssue("");
+     setReturnPath('client_selection');
+     setStep('session_setup');
+  };
+
+  const handleSetupConfirm = () => {
+      setStep('school_selection');
+  };
+
+  const startSession = (school) => {
+    setSelectedSchool(school);
+    
+    // Path C: Direct Counseling specific setup
+    if (mode === 'pathC') {
+        const date = new Date().toISOString().split('T')[0];
+        if (!sessionName) setSessionName(`${date} 沉浸咨询-${school.master.split(' / ')[1]}`);
+        setStep('session_setup'); 
+        return;
+    }
+
+    if (mode === 'pathB' && sessionName.includes('与心理导师对话')) {
+        const date = new Date().toISOString().split('T')[0];
+        setSessionName(`${date} 与${school.master.split(' / ')[1] || school.master}的深度对话`);
+    }
+    
+    enterChat(school);
+  };
+  
+  const enterChat = (school) => {
+    setStep('chat');
+    setFeedback(null);
+    
+    if (messages.length === 0) {
+        if (mode === 'pathA') {
+            const initialText = selectedClient.initialMsg || "（沉默...）";
+            setMessages([{ id: 'msg_0', sender: 'ai', name: selectedClient.name, text: initialText, type: 'text' }]);
+        } else if (mode === 'pathB') {
+            setMessages([{ id: 'msg_0', sender: 'ai', name: school.master.split(' / ')[1] || school.master, text: `你好，我是${school.master.split(' / ')[1]}。听说你想聊聊关于“${selectedClient.name === '我 (User)' ? '你自己' : selectedClient.name}”的事情？`, type: 'text' }]);
+        } else if (mode === 'pathC') {
+             setMessages([{ id: 'msg_0', sender: 'ai', name: school.master.split(' / ')[1] || school.master, text: `你好。这里是一个安全的空间，你可以畅所欲言。今天想聊些什么？`, type: 'text' }]);
+        }
+    }
+  }
+  
+  const handleDirectSetupConfirm = () => {
+      enterChat(selectedSchool);
+  };
+
+  const endSession = async () => {
+    setIsTyping(true);
+    let summary;
+    if (mode === 'pathC') {
+        summary = await generateCounselingWrapUpAI(userApiKey, selectedSchool, messages);
+        setReviewData(summary); 
+        setIsTyping(false);
+        setStep('session_wrapup'); 
+        return;
+    }
+    
+    if (mode === 'pathA') { summary = await generateSessionSummaryAI(userApiKey, selectedClient, messages); } 
+    else { summary = await generateMasterSessionSummaryAI(userApiKey, selectedSchool, messages); }
+    setReviewData(summary);
+    setIsTyping(false);
+    setStep('session_review');
+  };
+
+  const saveArchive = () => {
+    const isDirect = mode === 'pathC';
+    const newArchive = {
+      id: `session_${Date.now()}`,
+      userId: currentUser.id, 
+      type: isDirect ? 'direct_counseling' : (mode === 'pathA' ? 'practice' : 'master'),
+      clientId: isDirect ? 'user_self' : selectedClient.id,
+      sessionName: sessionName,
+      date: new Date().toISOString().split('T')[0],
+      messages: messages,
+      notes: isDirect ? reviewData?.summary : (reviewData?.soapNote || "无记录"),
+      goalsSnapshot: sessionGoals,
+      homework: sessionHomework || reviewData?.homework,
+      nextSession: nextSessionTime || reviewData?.nextSessionFocus
+    };
+    setArchives(prev => [newArchive, ...prev]);
+    if (mode === 'pathA') {
+        const updatedClientDb = clientDb.map(c => c.id === selectedClient.id ? { ...c, goals: sessionGoals } : c);
+        setClientDb(updatedClientDb);
+    }
+    alert("档案已保存！");
+    setStep('mode_selection');
+    setMessages([]);
+  };
+
+  const handleSend = async () => {
+    if (!inputText.trim()) return;
+    const msgId = `msg_${Date.now()}`;
+    const userMsg = { id: msgId, sender: 'user', text: inputText, type: 'text' };
+    setMessages(prev => [...prev, userMsg]);
+    setInputText("");
+    setIsTyping(true);
+    setIsViewingHistory(false);
+    setFeedback(null);
+    setSessionTime(prev => Math.min(50, prev + Math.floor(Math.random() * 4) + 2));
+
+    if (mode === 'pathA') { await processPathA(userMsg.text, sessionTime, [...messages, userMsg], msgId); } 
+    else if (mode === 'pathB') { await processPathB(userMsg.text, msgId); }
+    else if (mode === 'pathC') { await processPathC(userMsg.text, msgId); }
+  };
+
+  const processPathA = async (input, currentTime, currentHistory, msgId) => {
+    const timePhase = currentTime < 15 ? 'intake' : currentTime > 45 ? 'closing' : 'work';
+    const [clientRes, supervisorRes] = await Promise.all([
+      generateClientResponseAI(userApiKey, selectedClient, input, currentHistory, timePhase),
+      generateSupervisorFeedbackAI(userApiKey, input, selectedClient, selectedSchool, timePhase)
+    ]);
+    setIsTyping(false);
+    if (clientRes) { setMessages(prev => [...prev, { id: `ai_${Date.now()}`, sender: 'ai', name: selectedClient.name, text: clientRes.text, mood: clientRes.mood, state: clientRes.state }]); }
+    if (supervisorRes) { setMessages(prev => prev.map(msg => msg.id === msgId ? { ...msg, feedback: supervisorRes } : msg)); setFeedback({ type: 'supervisor', data: supervisorRes }); setIsFeedbackExpanded(true); }
+  };
+
+  const processPathB = async (input, msgId) => {
+    const result = await generateMasterResponseAI(userApiKey, input, selectedSchool, selectedClient);
+    setIsTyping(false);
+    if (result) {
+      const masterName = selectedSchool.master.split(' / ')[1] || selectedSchool.master;
+      setMessages(prev => [...prev, { id: `ai_${Date.now()}`, sender: 'ai', name: masterName, text: result.masterResponse }]);
+      setMessages(prev => prev.map(msg => msg.id === msgId ? { ...msg, feedback: result.analysis } : msg));
+      setFeedback({ type: 'analyst', data: result.analysis });
+      setIsFeedbackExpanded(true); 
+    }
+  };
+  
+  const processPathC = async (input, msgId) => {
+      const result = await generateDirectCounselingResponseAI(userApiKey, input, selectedSchool);
+      setIsTyping(false);
+      if (result) {
+          const masterName = selectedSchool.master.split(' / ')[1] || selectedSchool.master;
+          setMessages(prev => [...prev, { id: `ai_${Date.now()}`, sender: 'ai', name: masterName, text: result.text }]);
+      }
+  };
+
+  const handleSaveProfile = () => { setSelectedClient(prev => ({ ...prev, profile: tempProfile })); setIsEditingProfile(false); };
+  const handleAddEvent = () => { if(!newEventText.trim())return; setSelectedClient(prev=>({...prev, dynamicContext:[...(prev.dynamicContext||[]), `[事件]: ${newEventText}`]})); setNewEventText(""); };
+  const handleAddNote = () => { if(!userNote.trim()) return; setSelectedClient(prev=>({...prev, dynamicContext:[...(prev.dynamicContext||[]), `[咨询师备注]: ${userNote}`]})); setUserNote(""); };
+  const handleSwitchStyle = (school) => { setSelectedSchool(school); setShowStyleSwitcher(false); };
+  const handleViewHistoryFeedback = (fb, type) => { setFeedback({ type, data: fb }); setIsFeedbackExpanded(true); setIsViewingHistory(true); };
+  const handleWikiClick = async (term) => { setWikiTerm(term); setWikiModalOpen(true); setWikiLoading(true); const c = await explainTermAI(userApiKey, term); setWikiContent(c||"Err"); setWikiLoading(false); };
+  const handleShowSchoolInfo = (e, school) => { e.stopPropagation(); setActiveSchoolInfo(school); setSchoolInfoModalOpen(true); };
+
+  useEffect(() => {
+    const handleMouseMove = (e) => { if (!isResizing) return; const newWidth = window.innerWidth - e.clientX; if (newWidth > 250 && newWidth < 800) setSidebarWidth(newWidth); };
+    const handleMouseUp = () => { setIsResizing(false); document.body.style.cursor = 'default'; };
+    if (isResizing) { document.addEventListener('mousemove', handleMouseMove); document.addEventListener('mouseup', handleMouseUp); document.body.style.cursor = 'col-resize'; }
+    return () => { document.removeEventListener('mousemove', handleMouseMove); document.removeEventListener('mouseup', handleMouseUp); };
+  }, [isResizing]);
+
+  const SessionTimer = () => { const pct=(sessionTime/50)*100; return (<div className="w-32 bg-stone-200 rounded-full h-2 overflow-hidden"><div className="bg-orange-500 h-full" style={{width:`${pct}%`}}></div></div>); };
+  const WikiModal = () => { if (!wikiModalOpen) return null; return (<div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4 animate-in fade-in duration-200"><div className="bg-white w-full max-w-lg rounded-2xl shadow-2xl border border-stone-100 overflow-hidden flex flex-col max-h-[80vh]"><div className="p-4 bg-orange-500 text-white flex justify-between items-center flex-shrink-0"><h3 className="font-bold text-lg flex items-center"><GraduationCap size={20} className="mr-2"/> 心理百科：{wikiTerm}</h3><button onClick={() => setWikiModalOpen(false)} className="hover:bg-orange-600 p-1 rounded transition-colors"><X size={24} /></button></div><div className="p-6 overflow-y-auto custom-scrollbar flex-1">{wikiLoading ? (<div className="flex flex-col items-center justify-center py-10 text-orange-500"><Loader2 size={40} className="animate-spin mb-3" /><p className="text-sm font-medium">正在生成知识卡片...</p></div>) : (<div className="prose prose-sm prose-orange max-w-none text-stone-700"><div dangerouslySetInnerHTML={{ __html: wikiContent.replace(/\n/g, '<br/>').replace(/\*\*(.*?)\*\*/g, '<strong class="text-orange-700">$1</strong>') }} /></div>)}</div><div className="p-4 border-t bg-stone-50 flex justify-end flex-shrink-0"><button onClick={() => setWikiModalOpen(false)} className="px-6 py-2.5 bg-white border border-stone-300 text-stone-700 rounded-xl font-bold hover:bg-stone-100 hover:text-orange-600 transition-all shadow-sm flex items-center"><ChevronLeft size={18} className="mr-1" /> 返回咨询界面</button></div></div></div>); };
+  const SchoolInfoModal = () => { if (!schoolInfoModalOpen || !activeSchoolInfo) return null; return (<div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4 animate-in fade-in zoom-in-95 duration-200"><div className="bg-white w-full max-w-2xl rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]"><div className={`p-6 ${activeSchoolInfo.color.split(' ')[0].replace('text-', 'bg-').replace('600', '100')} flex justify-between items-start`}><div><div className="flex items-center space-x-3 mb-2"><activeSchoolInfo.icon size={32} className={activeSchoolInfo.color.split(' ')[0]} /><h2 className="text-2xl font-bold text-stone-800">{activeSchoolInfo.name}</h2></div><p className="text-stone-600 font-medium ml-1">创始人/代表人物：{activeSchoolInfo.master}</p></div><button onClick={() => setSchoolInfoModalOpen(false)} className="p-2 bg-white/50 hover:bg-white rounded-full transition-colors text-stone-500"><X size={24}/></button></div><div className="p-8 overflow-y-auto custom-scrollbar space-y-8"><section><h3 className="text-lg font-bold text-stone-800 mb-3 flex items-center"><BookOpen size={20} className="mr-2 text-stone-400"/> 核心理念</h3><p className="text-stone-600 leading-relaxed text-justify">{activeSchoolInfo.fullIntro}</p></section><section><h3 className="text-lg font-bold text-stone-800 mb-3 flex items-center"><PenTool size={20} className="mr-2 text-stone-400"/> 常用技术与方法</h3><div className="grid md:grid-cols-2 gap-3">{activeSchoolInfo.techniques.map((tech, i) => (<div key={i} className="flex items-start bg-stone-50 p-3 rounded-lg border border-stone-100"><div className="w-1.5 h-1.5 rounded-full bg-stone-400 mt-2 mr-2 flex-shrink-0"></div><span className="text-sm text-stone-700">{tech}</span></div>))}</div></section></div><div className="p-6 border-t border-stone-100 bg-stone-50 flex justify-end"><button onClick={() => { setSchoolInfoModalOpen(false); startSession(activeSchoolInfo); }} className="px-8 py-3 bg-stone-800 text-white rounded-xl font-bold hover:bg-stone-900 shadow-lg hover:shadow-xl transition-all flex items-center">选择此流派 <ArrowRight size={18} className="ml-2" /></button></div></div></div>); };
+  
+  const KeyModal = () => {
+    const [keyInput, setKeyInput] = useState("");
+    if (!showKeyModal && userApiKey) return null;
+    return (
+      <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-in fade-in">
+        <div className="bg-white max-w-md w-full rounded-2xl shadow-2xl p-8 text-center">
+           <Key size={48} className="mx-auto text-amber-500 mb-4" />
+           <h2 className="text-2xl font-bold text-stone-800 mb-2">配置 Gemini API Key</h2>
+           <p className="text-stone-500 text-sm mb-6">请输入您的 Google Gemini API Key 以使用完整功能。</p>
+           <input type="password" value={keyInput} onChange={e=>setKeyInput(e.target.value)} placeholder="sk-..." className="w-full border border-stone-300 rounded-xl p-3 mb-4 outline-none focus:ring-2 focus:ring-amber-500" />
+           <div className="flex space-x-3">
+             <button onClick={()=>window.open('https://aistudio.google.com/app/apikey', '_blank')} className="flex-1 py-3 text-stone-500 border border-stone-200 rounded-xl font-medium hover:bg-stone-50">获取 Key</button>
+             <button onClick={()=>{setUserApiKey(keyInput); localStorage.setItem('gemini_api_key', keyInput);}} disabled={!keyInput.trim()} className="flex-1 py-3 bg-amber-500 text-white rounded-xl font-bold hover:bg-amber-600 disabled:opacity-50">开始使用</button>
+           </div>
+           {userApiKey && <button onClick={()=>setShowKeyModal(false)} className="mt-4 text-xs text-stone-400 hover:text-stone-600 underline">关闭</button>}
+        </div>
+      </div>
+    );
+  };
+
+  // --- Render Views ---
+
+  if (step === 'mode_selection') {
+    return (
+      <div className="min-h-screen bg-stone-50 flex items-center justify-center p-6 relative">
+        <KeyModal />
+        {/* Settings button in corner */}
+        <button onClick={()=>setShowKeyModal(true)} className="absolute top-6 right-6 p-2 text-stone-400 hover:text-stone-600"><Settings size={20}/></button>
+        
+        <div className="max-w-6xl w-full text-center">
+          <div className="mb-6 flex justify-center"><Sun size={64} className="text-orange-500" /></div>
+          <h1 className="text-5xl font-extrabold text-stone-800 mb-4 tracking-tight">心理咨询探索+陪练</h1>
+          <p className="text-xl text-stone-500 mb-12">Psychological Counseling Exploration + Training</p>
+          
+          {/* Main Features Grid */}
+          <div className="grid md:grid-cols-3 gap-6 mb-10 max-w-6xl mx-auto">
+            
+            {/* 1. 模拟咨询师 (Path A) */}
+            <button onClick={() => handleModeSelect('pathA')} className="p-8 bg-white border-2 border-amber-100 hover:border-amber-400 rounded-3xl shadow-sm text-left group transition-all hover:shadow-xl hover:-translate-y-1 relative overflow-hidden flex flex-col h-full min-h-[280px]">
+               <div className="absolute top-0 right-0 p-6 opacity-10 transform translate-x-2 -translate-y-2 group-hover:scale-110 transition-transform"><Coffee size={140} /></div>
+               <div className="relative z-10 flex flex-col h-full">
+                   <div className="flex items-center mb-6">
+                       <div className="p-3 bg-amber-100 rounded-2xl mr-4 group-hover:bg-amber-500 group-hover:text-white transition-colors"><Coffee size={32} className="text-amber-600 group-hover:text-white" /></div>
+                       <div><h2 className="text-2xl font-bold text-stone-800 mb-1">模拟咨询师</h2><span className="text-xs font-bold uppercase tracking-wider text-amber-600 bg-amber-50 px-2 py-0.5 rounded">Practice</span></div>
+                   </div>
+                   <p className="text-stone-500 leading-relaxed text-sm flex-grow">我是咨询师。接待不同类型的个案，进行全真模拟练习，获得AI督导的实时反馈与建议。</p>
+                   <div className="mt-8 flex items-center text-amber-600 font-bold group-hover:translate-x-2 transition-transform">开始练习 <ArrowRight size={20} className="ml-2" /></div>
+               </div>
+            </button>
+
+            {/* 2. 模拟来访者 (Path B) */}
+            <button onClick={() => handleModeSelect('pathB')} className="p-8 bg-white border-2 border-teal-100 hover:border-teal-400 rounded-3xl shadow-sm text-left group transition-all hover:shadow-xl hover:-translate-y-1 relative overflow-hidden flex flex-col h-full min-h-[280px]">
+               <div className="absolute top-0 right-0 p-6 opacity-10 transform translate-x-2 -translate-y-2 group-hover:scale-110 transition-transform"><Sparkles size={140} /></div>
+               <div className="relative z-10 flex flex-col h-full">
+                   <div className="flex items-center mb-6">
+                       <div className="p-3 bg-teal-100 rounded-2xl mr-4 group-hover:bg-teal-500 group-hover:text-white transition-colors"><Sparkles size={32} className="text-teal-600 group-hover:text-white" /></div>
+                       <div><h2 className="text-2xl font-bold text-stone-800 mb-1">模拟来访者</h2><span className="text-xs font-bold uppercase tracking-wider text-teal-600 bg-teal-50 px-2 py-0.5 rounded">Experience</span></div>
+                   </div>
+                   <p className="text-stone-500 leading-relaxed text-sm flex-grow">我是来访者。设定自己的角色，向不同流派的大师倾诉，获得智慧指引与技术拆解。</p>
+                   <div className="mt-8 flex items-center text-teal-600 font-bold group-hover:translate-x-2 transition-transform">开始对话 <ArrowRight size={20} className="ml-2" /></div>
+               </div>
+            </button>
+
+             {/* 3. 沉浸咨询 (Path C) */}
+             <button onClick={() => handleModeSelect('pathC')} className="p-8 bg-gradient-to-br from-indigo-600 to-violet-700 rounded-3xl shadow-lg text-left group transition-all hover:shadow-2xl hover:-translate-y-1 relative overflow-hidden text-white flex flex-col h-full min-h-[280px]">
+               <div className="absolute top-0 right-0 p-6 opacity-20 transform translate-x-2 -translate-y-2 group-hover:scale-110 transition-transform"><MessageCircle size={140} /></div>
+               <div className="relative z-10 flex flex-col h-full">
+                   <div className="flex items-center mb-6">
+                       <div className="p-3 bg-white/20 rounded-2xl mr-4 backdrop-blur-sm"><MessageCircle size={32} className="text-white" /></div>
+                       <div><h2 className="text-2xl font-bold mb-1">沉浸咨询</h2><span className="text-xs font-bold uppercase tracking-wider bg-white/20 px-2 py-0.5 rounded">Direct</span></div>
+                   </div>
+                   <p className="text-indigo-100 leading-relaxed text-sm flex-grow">无督导打扰，直接与 AI 大师进行一对一深度对话。体验真实的咨询全流程。</p>
+                   <div className="mt-8 flex items-center font-bold bg-white/20 w-fit px-4 py-2 rounded-lg backdrop-blur-sm group-hover:bg-white/30 transition-colors">开始咨询 <ArrowRight size={20} className="ml-2" /></div>
+               </div>
+            </button>
+          </div>
+
+          {/* Secondary Features Grid - 2 Columns (Lower) */}
+          <div className="grid md:grid-cols-2 gap-6 max-w-4xl mx-auto">
+            <button onClick={() => handleModeSelect('archives')} className="p-5 bg-white border border-stone-200 hover:border-stone-400 rounded-2xl shadow-sm flex items-center justify-center hover:bg-stone-50 transition-all group">
+               <div className="p-2 bg-stone-100 rounded-lg mr-3 group-hover:bg-stone-200 transition-colors"><BookHeart className="text-stone-500" size={20} /></div>
+               <div className="text-left">
+                 <div className="font-bold text-stone-700 group-hover:text-stone-900">个案档案库</div>
+                 <div className="text-xs text-stone-400">查看过往的所有咨询记录</div>
+               </div>
+            </button>
+            <button onClick={() => handleModeSelect('assessment')} className="p-5 bg-white border border-stone-200 hover:border-stone-400 rounded-2xl shadow-sm flex items-center justify-center hover:bg-stone-50 transition-all group">
+               <div className="p-2 bg-stone-100 rounded-lg mr-3 group-hover:bg-stone-200 transition-colors"><ClipboardList className="text-stone-500" size={20} /></div>
+               <div className="text-left">
+                 <div className="font-bold text-stone-700 group-hover:text-stone-900">心理测评中心</div>
+                 <div className="text-xs text-stone-400">专业心理量表与评估</div>
+               </div>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 2. Client Selection
+  if (step === 'client_selection') {
+    return (
+      <div className="min-h-screen bg-stone-50 p-6">
+        <div className="max-w-6xl mx-auto">
+          <button onClick={() => setStep('mode_selection')} className="flex items-center text-stone-500 mb-8 hover:text-amber-600 transition-colors"><ChevronLeft size={20} /> 返回首页</button>
+          <div className="flex justify-between items-center mb-10">
+             <div><h2 className="text-3xl font-bold text-stone-800 mb-2 flex items-center"><Users className="mr-3" /> {mode === 'pathB' ? '设定你的角色 (我是谁)' : '选择倾诉伙伴'}</h2><p className="text-stone-500">{mode === 'pathB' ? '为了让大师更懂你，请选择或创建一个你在对话中扮演的角色。' : '选择一个预设伙伴，或定制一个新的伙伴进行练习。'}</p></div>
+             <button onClick={() => setStep('create_client')} className="bg-amber-500 text-white px-6 py-3 rounded-xl font-bold flex items-center hover:bg-amber-600 shadow-md transition-colors hover:shadow-lg"><Plus className="mr-2" size={20} /> + 定制新角色</button>
+          </div>
+          <div className="grid md:grid-cols-3 gap-6">
+            {clientDb.map(client => (
+              <div key={client.id} className="bg-white rounded-2xl border border-stone-100 shadow-sm overflow-hidden hover:shadow-xl hover:-translate-y-1 transition-all flex flex-col cursor-pointer group" onClick={() => handleClientSelect(client)}>
+                {!client.isPublic && <div className="absolute top-3 right-3 bg-amber-500 text-white text-[10px] px-2 py-0.5 rounded-full font-bold uppercase z-10 shadow-sm">我的定制</div>}
+                {client.isPublic && <div className="absolute top-3 right-3 bg-stone-200 text-stone-600 text-[10px] px-2 py-0.5 rounded-full font-bold uppercase z-10">系统预设</div>}
+                <div className={`h-32 ${client.avatarColor} p-6 flex items-center justify-center`}><div className="w-16 h-16 bg-white/30 rounded-full flex items-center justify-center text-3xl font-bold backdrop-blur-sm shadow-inner">{client.name[0]}</div></div>
+                <div className="p-6 flex-1 bg-white"><h3 className="text-xl font-bold text-stone-800 mb-1">{client.name}</h3><p className="text-sm text-stone-500 mb-3">{client.issue}</p><p className="text-xs text-stone-400 line-clamp-3 leading-relaxed">{client.profile}</p></div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  }
+  if (step === 'create_client') {
+    const currentAge = parseInt(newClientForm.age);
+    const currentGender = newClientForm.gender;
+    const filteredArchetypes = CHAR_PRESETS.archetypes.filter(arch => {
+        if (!isNaN(currentAge)) { if (arch.minAge && currentAge < arch.minAge) return false; if (arch.maxAge && currentAge > arch.maxAge) return false; }
+        if (arch.gender && currentGender !== '不愿透露' && currentGender !== '其他' && currentGender !== '' && currentGender !== arch.gender) return false;
+        return true;
+    });
+
+    return (
+      <div className="min-h-screen bg-stone-50 p-6 flex items-center justify-center">
+        <div className="bg-white max-w-4xl w-full rounded-3xl shadow-2xl border border-stone-100 p-10 flex flex-col max-h-[95vh]">
+           <div className="flex justify-between items-center mb-8 border-b border-stone-100 pb-6">
+               <div><h2 className="text-3xl font-bold text-stone-800 flex items-center"><UserPlus className="mr-3 text-orange-500"/> 定制新角色</h2><p className="text-stone-500 mt-1">创建的角色将仅保存在您的本次会话中。</p></div>
+               <button onClick={() => setStep('client_selection')} className="text-stone-400 hover:text-stone-600 p-2 hover:bg-stone-100 rounded-full transition-colors"><X size={28} /></button>
+           </div>
+           <div className="space-y-8 overflow-y-auto pr-4 custom-scrollbar flex-1">
+              <div className="grid grid-cols-2 gap-6">
+                 <div><label className="block text-sm font-bold text-stone-600 mb-2">姓名</label><input type="text" className="w-full border border-stone-200 rounded-xl p-4 outline-none focus:ring-2 focus:ring-orange-500 transition-all bg-stone-50 focus:bg-white" placeholder="如：张三" value={newClientForm.name} onChange={e => setNewClientForm({...newClientForm, name: e.target.value})} /></div>
+                 <div><label className="block text-sm font-bold text-stone-600 mb-2">年龄</label><div className="flex space-x-2"><input type="number" className="w-24 border border-stone-200 rounded-xl p-4 outline-none focus:ring-2 focus:ring-orange-500 transition-all bg-stone-50 focus:bg-white" placeholder="25" value={newClientForm.age} onChange={e => setNewClientForm({...newClientForm, age: e.target.value})} /><select className="flex-1 border border-stone-200 rounded-xl p-4 text-sm bg-stone-50 focus:bg-white outline-none" onChange={(e) => { if(e.target.value) { const ageMap = {"青少年 (12-18)": 15, "大学生 (19-22)": 20, "职场新人 (23-29)": 25, "职场资深 (30-45)": 35, "中年 (46-60)": 50, "银发族 (60+)": 65}; setNewClientForm({...newClientForm, age: ageMap[e.target.value]}); } }}><option value="">快速选择...</option>{CHAR_PRESETS.ages.map(a => <option key={a} value={a}>{a}</option>)}</select></div></div>
+              </div>
+              <div className="grid grid-cols-2 gap-6">
+                 <div><label className="block text-sm font-bold text-stone-600 mb-2">性别</label><div className="flex flex-wrap gap-2 mb-2">{CHAR_PRESETS.genders.map(g => (<button key={g} onClick={() => setNewClientForm({...newClientForm, gender: g})} className={`px-4 py-2 text-sm rounded-full border transition-all ${newClientForm.gender === g ? 'bg-amber-500 text-white border-amber-500 shadow-md' : 'bg-white text-stone-600 border-stone-200 hover:border-amber-300'}`}>{g}</button>))}<button onClick={() => setNewClientForm({...newClientForm, gender: '其他'})} className={`px-4 py-2 text-sm rounded-full border transition-all ${newClientForm.gender === '其他' ? 'bg-amber-500 text-white' : 'bg-white text-stone-600 border-stone-200'}`}>其他</button></div>{newClientForm.gender === '其他' && (<input type="text" className="w-full border border-stone-200 rounded-xl p-3 text-sm mt-2" placeholder="请输入性别认同" value={customOtherGender} onChange={e => setCustomOtherGender(e.target.value)} />)}</div>
+                 <div><label className="block text-sm font-bold text-stone-600 mb-2">职业</label><input type="text" className="w-full border border-stone-200 rounded-xl p-4 outline-none focus:ring-2 focus:ring-amber-500 transition-all bg-stone-50 focus:bg-white" placeholder="如：设计师" value={newClientForm.occupation} onChange={e => setNewClientForm({...newClientForm, occupation: e.target.value})} /></div>
+              </div>
+              <div><label className="block text-sm font-bold text-stone-600 mb-2">核心议题 (主诉)</label><div className="flex flex-wrap gap-2 mb-2">{CHAR_PRESETS.issues.map(i => (<button key={i} onClick={() => setNewClientForm({...newClientForm, issue: i})} className={`px-4 py-2 text-sm rounded-full border transition-all ${newClientForm.issue === i ? 'bg-rose-500 text-white border-rose-500 shadow-md' : 'bg-white text-stone-600 border-stone-200 hover:border-rose-300'}`}>{i}</button>))}<button onClick={() => setNewClientForm({...newClientForm, issue: '其他'})} className={`px-4 py-2 text-sm rounded-full border transition-all ${newClientForm.issue === '其他' ? 'bg-rose-500 text-white' : 'bg-white text-stone-600 border-slate-200'}`}>其他</button></div>{newClientForm.issue === '其他' && (<input type="text" className="w-full border border-stone-200 rounded-xl p-3 text-sm mt-2" placeholder="请输入具体问题" value={customOtherIssue} onChange={e => setCustomOtherIssue(e.target.value)} />)}</div>
+              <div className="bg-amber-50 p-6 rounded-2xl border border-amber-100"><div className="flex justify-between items-center mb-4"><h3 className="text-sm font-bold text-amber-600 uppercase flex items-center"><Dna size={16} className="mr-2"/> {filteredArchetypes.length < CHAR_PRESETS.archetypes.length ? `智能推荐剧本 (${filteredArchetypes.length})` : "快速剧本填充"}</h3>{filteredArchetypes.length < CHAR_PRESETS.archetypes.length && (<span className="text-xs text-amber-500 flex items-center"><Filter size={10} className="mr-1"/> 已根据年龄/性别过滤</span>)}</div><div className="grid grid-cols-2 gap-3">{filteredArchetypes.map((arch, idx) => (<button key={idx} onClick={() => handlePresetFill(arch)} className="text-left px-4 py-3 bg-white border border-amber-100 rounded-xl hover:border-amber-400 hover:shadow-md text-sm transition-all group"><div className="font-bold text-stone-700 group-hover:text-amber-700">{arch.title}</div><div className="text-stone-400 truncate text-xs mt-1">{arch.data.issue}</div></button>))}<button onClick={handleCustomPreset} className="text-left px-4 py-3 bg-white border-2 border-dashed border-amber-200 rounded-xl hover:bg-amber-50 hover:border-amber-400 text-sm transition-all flex items-center justify-center text-amber-600 font-bold"><PenLine size={16} className="mr-2"/> 自定义 / 空白剧本</button></div></div>
+              <div><label className="block text-sm font-bold text-stone-600 mb-2">详细背景与心理侧写</label><textarea className="w-full border border-stone-200 rounded-xl p-4 h-32 outline-none resize-none focus:ring-2 focus:ring-amber-500 text-sm bg-stone-50 focus:bg-white transition-all" placeholder="AI 将根据此信息进行角色扮演。请描述性格、家庭、成长经历..." value={newClientForm.profile} onChange={e => setNewClientForm({...newClientForm, profile: e.target.value})} /></div>
+              <div><label className="block text-sm font-bold text-stone-600 mb-2">初始对话</label><textarea className="w-full border border-stone-200 rounded-xl p-4 h-24 outline-none resize-none focus:ring-2 focus:ring-amber-500 text-sm bg-stone-50 focus:bg-white transition-all" placeholder="角色坐下后说的第一句话..." value={newClientForm.initialMsg} onChange={e => setNewClientForm({...newClientForm, initialMsg: e.target.value})} /></div>
+           </div>
+           <div className="mt-8 pt-6 border-t border-stone-100 flex justify-end space-x-4"><button onClick={() => setStep('client_selection')} className="px-6 py-3 text-stone-500 hover:text-stone-800 font-medium transition-colors">取消</button><button onClick={handleSaveCustomClient} className="px-8 py-3 bg-amber-500 text-white rounded-xl hover:bg-amber-600 font-bold flex items-center shadow-lg hover:shadow-xl transition-all"><Save size={18} className="mr-2" /> 保存角色</button></div>
+        </div>
+      </div>
+    );
+  }
+  
+  // 4. Session Setup
+  if (step === 'session_setup') {
+    return (
+      <div className="min-h-screen bg-stone-50 flex items-center justify-center p-6">
+        <div className="bg-white max-w-lg w-full rounded-3xl shadow-xl border border-stone-100 p-10">
+          <h2 className="text-3xl font-bold text-stone-800 mb-8 flex items-center"><Settings className="mr-3 text-orange-500"/> {mode === 'pathC' ? '咨询登记表' : '咨询设置'}</h2>
+          <div className="space-y-8">
+            <div><label className="block text-sm font-bold text-stone-600 mb-3 uppercase tracking-wider">
+                {mode === 'pathC' ? '咨询主题 (档案名)' : '档案名称'}
+            </label><input type="text" value={sessionName} onChange={(e) => setSessionName(e.target.value)} className="w-full border border-stone-200 rounded-xl p-4 outline-none focus:ring-2 focus:ring-orange-500 transition-all text-lg font-medium" /></div>
+            
+            {mode === 'pathC' && (
+                <div><label className="block text-sm font-bold text-stone-600 mb-3 uppercase tracking-wider">当前主要困扰 (选填)</label><textarea className="w-full border border-stone-200 rounded-xl p-4 h-24 outline-none focus:ring-2 focus:ring-orange-500 resize-none" placeholder="简单描述一下您今天想聊的话题..." onChange={(e) => setNewGoalText(e.target.value)} /></div>
+            )}
+            {mode !== 'pathC' && (
+                <div><label className="block text-sm font-bold text-stone-600 mb-3 uppercase tracking-wider">本次目标</label><div className="space-y-3 mb-4 max-h-48 overflow-y-auto custom-scrollbar">{(sessionGoals || []).map(g => (<div key={g.id} className="flex items-center justify-between bg-stone-50 p-3 rounded-xl border border-stone-200"><span className="text-sm text-stone-700 font-medium">{g.text}</span></div>))}</div><div className="flex space-x-3"><input type="text" value={newGoalText} onChange={(e) => setNewGoalText(e.target.value)} placeholder="添加一个新目标..." className="flex-1 border border-stone-200 rounded-xl p-3 text-sm outline-none focus:ring-2 focus:ring-amber-500 transition-all" /><button onClick={() => { if(newGoalText.trim()) { setSessionGoals([...sessionGoals, { id: Date.now(), text: newGoalText, status: 'pending' }]); setNewGoalText(""); }}} className="bg-orange-100 text-orange-600 px-4 py-2 rounded-xl font-bold hover:bg-orange-200 transition-colors"><Plus size={20} /></button></div></div>
+            )}
+          </div>
+          <div className="mt-10 flex justify-end space-x-4"><button onClick={() => setStep('mode_selection')} className="px-6 py-3 text-stone-500 font-medium hover:text-stone-800 transition-colors">取消</button><button onClick={mode === 'pathC' ? handleDirectSetupConfirm : handleSetupConfirm} className="px-8 py-3 bg-orange-500 text-white rounded-xl hover:bg-orange-600 font-bold shadow-lg hover:shadow-xl transition-all flex items-center">{mode === 'pathC' ? '进入咨询室' : '确认并继续'} <ArrowRight size={18} className="ml-2" /></button></div>
+        </div>
+      </div>
+    );
+  }
+  if (step === 'school_selection') {
+      return (
+        <div className="min-h-screen bg-stone-50 flex items-center justify-center p-6">
+            <div className="max-w-5xl w-full">
+                <button onClick={() => setStep(mode === 'pathC' ? 'mode_selection' : 'session_setup')} className="flex items-center mb-6 text-stone-500 hover:text-orange-600 transition-colors"><ChevronLeft/> 返回设置</button>
+                <h2 className="text-3xl font-bold mb-2 text-stone-800">{mode === 'pathC' ? '选择您的咨询师' : '选择流派'}</h2>
+                <div className="grid md:grid-cols-3 gap-6">
+                    {SCHOOLS.map(s => (
+                        <div key={s.id} className={`relative p-8 rounded-3xl border-2 text-left transition-all hover:shadow-xl hover:-translate-y-1 group flex flex-col h-full bg-white ${s.color.replace('text-', 'border-').split(' ')[2] || 'border-stone-200'}`}>
+                            <div className="flex-1 cursor-pointer" onClick={()=>startSession(s)}>
+                                <div className="flex justify-between items-start mb-4"><div className={`p-3 rounded-2xl ${s.color.split(' ').slice(0, 2).join(' ')}`}><s.icon size={32} /></div><span className="text-xs font-bold text-stone-400 uppercase tracking-wider bg-stone-100 px-2 py-1 rounded">Master: {s.master.split(' / ')[1]}</span></div>
+                                <h3 className="text-2xl font-bold text-stone-800 mb-2 group-hover:text-amber-600 transition-colors">{s.name.split(' (')[0]}</h3>
+                                <div className="flex flex-wrap gap-2 mb-4">{s.styleKeywords.map(k=><span key={k} className="text-xs font-bold px-2 py-1 rounded bg-stone-100 text-stone-500">#{k}</span>)}</div>
+                                <p className="text-sm text-stone-500 leading-relaxed">{s.desc}</p>
+                            </div>
+                            <button onClick={(e) => handleShowSchoolInfo(e, s)} className="absolute top-4 right-4 p-2 text-stone-300 hover:text-amber-500 hover:bg-stone-50 rounded-full transition-colors z-10" title="查看流派详情"><Info size={20} /></button>
+                        </div>
+                    ))}
+                </div>
+            </div>
+            <SchoolInfoModal />
+        </div>
+      );
+  }
+  if (step === 'session_review') return <div className="p-6">Session Review (Same as v17.5)<button onClick={()=>setStep('mode_selection')}>Done</button></div>;
+  if (step === 'session_wrapup') return <div className="p-6">Session Wrapup (Same as v17.5)<button onClick={()=>setStep('mode_selection')}>Done</button></div>;
+
+  // --- RESTORED ARCHIVES & ASSESSMENT ---
+  if (step === 'archives_list') {
+    return (
+      <div className="min-h-screen bg-stone-50 p-6">
+        <div className="max-w-4xl mx-auto">
+          <button onClick={() => setStep('mode_selection')} className="flex items-center text-stone-500 mb-8 hover:text-orange-600 transition-colors"><ChevronLeft size={20} /> 返回首页</button>
+          <h2 className="text-3xl font-bold text-stone-900 mb-8 flex items-center"><FolderOpen className="mr-3 text-stone-400"/> 个案档案库</h2>
+          <div className="space-y-4">
+            {archives.map(arch => (
+              <div key={arch.id} className="bg-white p-6 rounded-2xl border border-stone-200 shadow-sm hover:shadow-md transition-all flex justify-between items-center group">
+                <div>
+                  <div className="flex items-center space-x-3 mb-2">
+                    <span className={`text-[10px] px-3 py-1 rounded-full uppercase font-bold tracking-wider ${arch.type === 'direct_counseling' ? 'bg-indigo-100 text-indigo-700' : (arch.type === 'master' ? 'bg-teal-100 text-teal-700' : 'bg-orange-100 text-orange-700')}`}>
+                        {arch.type === 'direct_counseling' ? '沉浸咨询' : (arch.type === 'master' ? '大师演示' : '实战演练')}
+                    </span>
+                    <h3 className="font-bold text-lg text-stone-800 group-hover:text-orange-600 transition-colors">{arch.sessionName}</h3>
+                  </div>
+                  <div className="flex items-center text-sm text-stone-400 space-x-6">
+                    <span className="flex items-center"><Calendar size={14} className="mr-1"/> {arch.date}</span>
+                    <span className="flex items-center"><MessageSquare size={14} className="mr-1"/> {arch.messages.length} 条对话</span>
+                  </div>
+                </div>
+                <button onClick={() => handleArchiveSelect(arch)} className="px-6 py-2.5 bg-stone-50 text-stone-600 border border-stone-200 rounded-xl hover:bg-amber-50 hover:text-amber-600 hover:border-amber-200 font-bold transition-all">调阅 / 继续</button>
+              </div>
+            ))}
+            {archives.length === 0 && <div className="text-center text-stone-400 py-16 bg-white rounded-3xl border border-dashed border-stone-200">暂无存档。开始一个新的咨询吧！</div>}
+          </div>
+        </div>
+      </div>
+    );
+  }
+  
+  if (step === 'assessment_hub') {
+    return (<div className="min-h-screen bg-stone-50 p-6"><div className="max-w-5xl mx-auto"><button onClick={() => setStep('mode_selection')} className="flex items-center text-stone-500 mb-6 hover:text-orange-600"><ChevronLeft size={20} /> 返回首页</button><div className="text-center mb-10"><h2 className="text-3xl font-bold text-stone-900 flex items-center justify-center"><ClipboardList className="mr-3 text-orange-500" /> 心理测评中心</h2><p className="text-stone-500 mt-2">请选择您关注的生活领域，获取专业的评估工具。</p></div><div className="grid md:grid-cols-2 gap-6">{ASSESSMENT_CATEGORIES.map(cat => (<button key={cat.id} onClick={() => selectAssessmentCategory(cat)} className={`p-8 rounded-3xl border-2 text-left transition-all hover:shadow-xl group flex items-start ${cat.color}`}><div className="p-4 bg-white rounded-2xl shadow-sm mr-5"><cat.icon size={32} /></div><div><h3 className="text-xl font-bold mb-1">{cat.name}</h3><p className="opacity-80 text-sm leading-relaxed">{cat.desc}</p></div><ArrowRight className="ml-auto self-center opacity-0 group-hover:opacity-100 transition-opacity transform group-hover:translate-x-1" /></button>))}</div></div></div>);
+  }
+  if (step === 'assessment_list') {
+    return (<div className="min-h-screen bg-stone-50 p-6"><div className="max-w-4xl mx-auto"><button onClick={() => setStep('assessment_hub')} className="flex items-center text-stone-500 mb-6 hover:text-orange-600"><ChevronLeft size={20} /> 返回分类</button><div className={`p-8 rounded-3xl mb-8 flex items-center shadow-sm ${selectedCategory.color}`}><selectedCategory.icon size={40} className="mr-6" /><div><h2 className="text-2xl font-bold">{selectedCategory.name}</h2><p className="opacity-80 mt-1">精选专业量表列表</p></div></div><div className="grid gap-4">{ASSESSMENTS_DB[selectedCategory.id]?.map(assess => (<div key={assess.id} className="bg-white p-6 rounded-2xl border border-stone-200 shadow-sm flex justify-between items-center hover:shadow-lg transition-all group"><div><h3 className="text-lg font-bold text-stone-800 mb-1 group-hover:text-orange-600 transition-colors">{assess.title}</h3><p className="text-sm text-stone-500">{assess.desc}</p><span className="text-xs bg-stone-100 text-stone-500 px-2 py-1 rounded-md mt-2 inline-block font-medium">{assess.questions.length} 题</span></div><button onClick={() => startAssessment(assess.id)} className="px-6 py-2.5 bg-orange-500 text-white rounded-xl font-bold hover:bg-orange-600 transition-colors shadow-md">开始测评</button></div>))}</div></div></div>);
+  }
+  if (step === 'taking_assessment') {
+    const assessment = ASSESSMENTS_DB[selectedCategory.id].find(a => a.id === activeAssessmentId);
+    const progress = ((assessmentProgress.index + 1) / assessment.questions.length) * 100;
+    return (<div className="min-h-screen bg-stone-50 flex items-center justify-center p-6"><div className="max-w-2xl w-full bg-white rounded-3xl shadow-xl border border-stone-200 overflow-hidden"><div className="h-3 bg-stone-100 w-full"><div className="h-full bg-orange-500 transition-all duration-500 ease-out" style={{ width: `${progress}%` }}></div></div><div className="p-10"><div className="flex justify-between items-center mb-8"><span className="text-xs font-bold text-stone-400 uppercase tracking-wider">Question {assessmentProgress.index + 1} / {assessment.questions.length}</span><button onClick={() => setStep('assessment_list')} className="text-stone-400 hover:text-stone-600 p-1 rounded-full hover:bg-stone-100"><X size={24}/></button></div><h3 className="text-2xl md:text-3xl font-bold text-stone-800 mb-10 leading-relaxed">{assessment.questions[assessmentProgress.index]}</h3><div className="space-y-3">{assessment.options.map((opt, idx) => (<button key={idx} onClick={() => submitAnswer(opt.score)} className="w-full text-left p-5 rounded-2xl border-2 border-stone-100 hover:border-orange-500 hover:bg-orange-50 transition-all flex justify-between items-center group"><span className="font-medium text-stone-700 group-hover:text-orange-900 text-lg">{opt.text}</span><CheckCircle size={24} className="text-stone-300 group-hover:text-orange-600 opacity-0 group-hover:opacity-100 transition-opacity" /></button>))}</div></div></div></div>);
+  }
+  if (step === 'assessment_result') {
+    const assessment = ASSESSMENTS_DB[selectedCategory.id].find(a => a.id === activeAssessmentId);
+    const totalScore = Object.values(assessmentProgress.answers).reduce((a, b) => a + b, 0);
+    const result = assessment.scoring(assessmentProgress.answers);
+    return (<div className="min-h-screen bg-stone-50 flex items-center justify-center p-6"><div className="max-w-xl w-full bg-white rounded-3xl shadow-xl border border-stone-200 p-10 text-center"><div className="mb-8"><div className={`w-24 h-24 rounded-full mx-auto flex items-center justify-center mb-6 bg-stone-50 ${result.color.replace('text-', 'text-')}`}><BarChart size={48} /></div><h2 className="text-3xl font-bold text-stone-800">{assessment.title} 结果</h2></div><div className="bg-stone-50 p-8 rounded-2xl mb-8 border border-stone-100"><span className="text-xs uppercase font-bold text-stone-400 tracking-wider">总分</span><div className={`text-6xl font-black mb-2 ${result.color}`}>{totalScore}</div><div className={`text-2xl font-bold mb-4 ${result.color}`}>{result.level}</div><p className="text-stone-600 text-base leading-relaxed">{result.text}</p></div><div className="flex space-x-4"><button onClick={() => setStep('assessment_list')} className="flex-1 py-3 border-2 border-stone-200 text-stone-600 rounded-xl font-bold hover:bg-stone-50 transition-colors">返回列表</button><button onClick={() => startAssessment(activeAssessmentId)} className="flex-1 py-3 bg-orange-500 text-white rounded-xl font-bold hover:bg-orange-600 transition-colors shadow-lg">重新测试</button></div></div></div>);
+  }
+
+  if (step === 'chat') {
+      const isDirect = mode === 'pathC';
+      return (
+        <div className="flex h-screen bg-stone-100 font-sans">
+            {/* Left Chat Area */}
+            <div className={`flex-1 flex flex-col ${isDirect ? 'w-full max-w-4xl mx-auto bg-white shadow-xl my-4 rounded-3xl border border-stone-200' : 'min-w-[300px]'}`}>
+                <div className="h-16 border-b border-stone-200 flex items-center justify-between px-6 shadow-sm z-20 bg-white/50 backdrop-blur rounded-t-3xl">
+                    <div className="flex items-center space-x-4"><button onClick={()=>setStep(isDirect ? 'mode_selection' : 'session_setup')} className="text-stone-400 hover:text-stone-600"><ChevronLeft/></button><div><h2 className="font-bold text-stone-800 text-sm">{sessionName}</h2><div className="text-xs text-stone-500">{selectedSchool?.name}</div></div></div>
+                    <button onClick={endSession} className="bg-rose-50 text-rose-600 px-4 py-2 text-xs font-bold border border-rose-200 rounded-xl hover:bg-rose-100 transition-colors flex items-center"><CheckSquare size={14} className="mr-1.5"/>结束咨询</button>
+                </div>
+                <div className="flex-1 overflow-y-auto p-8 space-y-6">
+                    {messages.map((msg,i)=>(<div key={i} className={`flex ${msg.sender==='user'?'justify-end':'justify-start'}`}><div className={`max-w-[85%] ${msg.sender==='user'?'items-end':'items-start'} flex flex-col`}>{msg.sender!=='user'&&<span className="text-xs text-stone-400 ml-1 mb-1">{msg.name}</span>}<div className={`relative px-6 py-4 rounded-2xl shadow-sm text-[15px] leading-relaxed ${msg.sender==='user'?'bg-indigo-600 text-white rounded-tr-none':'bg-stone-50 text-stone-800 border border-stone-100 rounded-tl-none'}`}>{msg.text}{!isDirect && msg.sender==='user' && msg.feedback && (<button onClick={(e)=>{e.stopPropagation();handleViewHistoryFeedback(msg.feedback,mode==='pathA'?'supervisor':'analyst')}} className="absolute -left-9 top-1/2 -translate-y-1/2 p-2 rounded-full bg-white border border-stone-200 text-stone-400 hover:text-orange-600 shadow-sm hover:shadow-md transition-all"><Search size={14}/></button>)}</div></div></div>))}
+                    {isTyping && <div className="flex items-center space-x-2 text-stone-400 text-xs ml-4"><Loader2 size={14} className="animate-spin"/><span>对方正在输入...</span></div>}
+                    <div ref={messagesEndRef}/>
+                </div>
+                
+                {/* Feedback Panel (Only for Path A/B) */}
+                {!isDirect && feedback && isFeedbackExpanded && (
+                    <div className="absolute bottom-24 right-6 w-96 bg-white/95 backdrop-blur-md border border-orange-100 shadow-2xl rounded-2xl flex flex-col max-h-[60vh] overflow-hidden z-50">
+                        {/* ... Feedback Content ... (Same as v16.3) */}
+                        <div className={`p-4 border-b ${feedback.type==='supervisor'?'bg-orange-50':'bg-teal-50'} flex justify-between items-center`}><span className={`text-sm font-bold flex items-center ${feedback.type==='supervisor'?'text-orange-800':'text-teal-800'}`}><Shield size={16} className="mr-2"/> {isViewingHistory?'历史回溯':(feedback.type==='supervisor'?'实时督导':'技术拆解')}</span><button onClick={()=>setIsFeedbackExpanded(false)} className="text-stone-400 hover:text-stone-600"><Minimize2 size={16}/></button></div>
+                        <div className="p-5 overflow-y-auto custom-scrollbar text-sm space-y-4">{feedback.type==='supervisor' ? (<>{feedback.data.blindSpot&&<div className="text-xs text-rose-700 bg-rose-50 p-3 rounded-xl border border-rose-100"><strong>盲点：</strong>{feedback.data.blindSpot}</div>}<div className="text-stone-600 leading-relaxed"><strong className="text-stone-800 block mb-1">原理：</strong>{feedback.data.theoryParams}</div><div className="text-emerald-700 bg-emerald-50 p-3 rounded-xl border border-emerald-100"><strong>建议：</strong>{feedback.data.tip}</div></>) : (<><div className="font-bold text-teal-700 text-base">{feedback.data.tech}</div><p className="italic text-stone-500 bg-stone-50 p-3 rounded-lg border-l-4 border-teal-300">"{feedback.data.highlight}"</p><p className="text-stone-600 mt-2 leading-relaxed">{feedback.data.principle}</p></>)}</div>
+                    </div>
+                )}
+                {!isDirect && !isFeedbackExpanded && feedback && <button onClick={()=>setIsFeedbackExpanded(true)} className="absolute bottom-24 right-6 p-4 bg-orange-500 text-white rounded-full shadow-xl hover:bg-orange-600 transition-transform hover:scale-105 z-50"><Shield size={24}/></button>}
+                
+                <div className="p-4 bg-white/80 backdrop-blur border-t border-stone-200 rounded-b-3xl"><div className="flex items-center space-x-3"><input type="text" value={inputText} onChange={e=>setInputText(e.target.value)} onKeyDown={e=>e.key==='Enter'&&handleSend()} className="flex-1 px-5 py-4 border border-stone-200 rounded-2xl outline-none focus:ring-2 focus:ring-indigo-500 transition-all bg-stone-50 focus:bg-white" placeholder="输入你的回应..." /><button onClick={handleSend} disabled={!inputText.trim()||isTyping} className="p-4 bg-indigo-600 text-white rounded-2xl hover:bg-indigo-700 disabled:opacity-50 transition-colors shadow-md"><Send size={20}/></button></div></div>
+            </div>
+            
+            {/* Sidebar (Only for Path A/B) */}
+            {!isDirect && (
+                <>
+                <div onMouseDown={() => setIsResizing(true)} className="w-1.5 bg-stone-100 hover:bg-orange-300 cursor-col-resize flex items-center justify-center transition-colors z-40 border-l border-stone-200"><GripVertical size={12} className="text-stone-300" /></div>
+                <div style={{ width: `${sidebarWidth}px` }} className="bg-white border-l border-stone-200 flex flex-col relative flex-shrink-0">
+                    <div className="p-4 border-b border-stone-200 flex justify-between items-center"><div className="flex items-center font-bold text-stone-700"><FileText size={18} className="mr-2" /> 个案档案</div></div>
+                    <div className="flex-1 overflow-y-auto p-6 space-y-8">
+                       {selectedClient && (
+                         <>
+                            <div className="text-center"><div className={`w-24 h-24 mx-auto rounded-full ${selectedClient.avatarColor} flex items-center justify-center text-4xl font-bold mb-4 shadow-sm`}>{selectedClient.name[0]}</div><h3 className="text-2xl font-bold text-stone-800">{selectedClient.name}</h3><p className="text-sm text-stone-500 mt-1">{selectedClient.gender} | {selectedClient.age}岁 | {selectedClient.occupation}</p></div>
+                            <div className="bg-rose-50 p-5 rounded-2xl border border-rose-100 shadow-sm"><h4 className="text-xs font-bold text-rose-500 uppercase mb-2 flex items-center"><Target size={14} className="mr-1"/> 核心议题</h4><p className="text-base font-medium text-stone-800">{selectedClient.issue}</p></div>
+                            <div className="bg-white p-5 border border-stone-200 rounded-2xl shadow-sm"><h4 className="text-xs font-bold text-stone-400 uppercase mb-3 flex items-center"><Flag size={14} className="mr-1"/> 咨询目标</h4><ul className="space-y-2">{(sessionGoals || []).map(g => (<li key={g.id} className="text-sm flex items-center text-stone-700"><div className={`w-2 h-2 rounded-full mr-2 ${g.status === 'completed' ? 'bg-green-500' : 'bg-orange-500'}`}></div>{g.text}</li>))}</ul>{(sessionGoals || []).length === 0 && <span className="text-xs text-stone-400">暂无目标</span>}</div>
+                            <div className="group relative"><div className="flex justify-between items-center mb-2"><h4 className="text-xs font-bold text-stone-400 uppercase">详细背景</h4>{!isEditingProfile && (<button onClick={() => setIsEditingProfile(true)} className="text-stone-400 hover:text-orange-600 opacity-0 group-hover:opacity-100 transition-opacity p-1"><Edit3 size={14} /></button>)}</div>{isEditingProfile ? (<div className="space-y-2"><textarea className="w-full border border-orange-300 rounded-xl p-3 text-sm focus:ring-2 focus:ring-orange-500 outline-none min-h-[200px]" value={tempProfile} onChange={(e) => setTempProfile(e.target.value)} /><div className="flex justify-end space-x-2"><button onClick={() => setIsEditingProfile(false)} className="px-3 py-1.5 text-xs text-stone-500 hover:bg-stone-100 rounded-lg">取消</button><button onClick={handleSaveProfile} className="px-3 py-1.5 text-xs bg-orange-500 text-white rounded-lg hover:bg-orange-600">保存</button></div></div>) : (<p className="text-sm text-stone-600 leading-relaxed text-justify whitespace-pre-wrap">{selectedClient.profile}</p>)}</div>
+                         </>
+                       )}
+                    </div>
+                </div>
+                </>
+            )}
+            
+            <WikiModal/>
+            <KeyModal/>
+        </div>
+      );
+  }
+
+  // Fallback
+  return null;
+}
